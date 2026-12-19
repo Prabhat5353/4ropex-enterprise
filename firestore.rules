@@ -1,0 +1,301 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // Collection: admins
+    // Document ID: {userId} (Firebase Auth UID)
+    // Fields:
+    //   - email: string (optional) - Admin email
+    //   - displayName: string (optional) - Admin name
+    //   - createdAt: timestamp (optional) - Grant timestamp
+    // Access: Read own doc only; client writes completely forbidden.
+    //
+    // Collection: users
+    // Document ID: {userId} (Firebase Auth UID)
+    // Fields:
+    //   - uid: string (required, immutable, == userId)
+    //   - email: string (required, valid email format, <= 254 chars)
+    //   - displayName: string (required, 1..100 chars)
+    //   - accountType: string (required, 'Client' | 'Student')
+    //   - role: string (required, 'user' on owner create; immutable for owner)
+    //   - phone: string (optional, <= 25 chars)
+    //   - photoURL: string (optional, <= 500 chars)
+    //   - createdAt: timestamp (optional, immutable if set)
+    //   - updatedAt: timestamp (optional)
+    //
+    // Collection: projects
+    // Document ID: {projectId}
+    // Fields:
+    //   - title: string (required, 1..150 chars)
+    //   - category: string (required, 1..60 chars)
+    //   - buildType: string (required, 1..60 chars)
+    //   - audience: string (required, 1..60 chars)
+    //   - priceInr: number (required, >= 0, <= 100000000)
+    //   - techStack: list (required, <= 30 items)
+    //   - description: string (optional, <= 5000 chars)
+    //   - shortDescription: string (optional, <= 300 chars)
+    //   - featured: bool (optional)
+    //   - demoUrl: string (optional, <= 500 chars)
+    //   - imageUrl: string (optional, <= 500 chars)
+    //   - deliveryTime: string (optional, <= 100 chars)
+    //   - features: list (optional, <= 30 items)
+    //   - createdAt: timestamp (optional, immutable if set)
+    //   - updatedAt: timestamp (optional)
+    //
+    // Collection: orders
+    // Document ID: {orderId}
+    // Fields:
+    //   - userId: string (required, immutable, == request.auth.uid on create)
+    //   - userEmail: string (required, valid email, <= 254 chars)
+    //   - userName: string (required, 1..100 chars)
+    //   - userRole: string (required, 'Client' | 'Student')
+    //   - requestType: string (required, 'Ready-Made' | 'Custom Build')
+    //   - projectTitle: string (required, 1..200 chars)
+    //   - requirements: string (required, 1..5000 chars)
+    //   - status: string (required, 'Pending Review' on create;
+    //             'Pending Review' | 'In Progress' | 'Demo Ready' | 'Completed' on update)
+    //   - projectId: string (optional, <= 128 chars)
+    //   - phone: string (optional, <= 25 chars)
+    //   - timeline: string (optional, <= 100 chars)
+    //   - budget: string (optional, <= 100 chars)
+    //   - adminNotes: string (optional, admin-managed, <= 2000 chars)
+    //   - deliverableUrl: string (optional, admin-managed, <= 500 chars)
+    //   - demoUrl: string (optional, admin-managed, <= 500 chars)
+    //   - createdAt: timestamp (optional, immutable if set)
+    //   - updatedAt: timestamp (optional)
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function validStringLength(data, field, minLen, maxLen) {
+      return data[field] is string &&
+        data[field].size() >= minLen &&
+        data[field].size() <= maxLen;
+    }
+
+    function isValidOptionalString(data, field, minLen, maxLen) {
+      return !(field in data) ||
+        (data[field] is string &&
+         data[field].size() >= minLen &&
+         data[field].size() <= maxLen);
+    }
+
+    function isValidOptionalBool(data, field) {
+      return !(field in data) || data[field] is bool;
+    }
+
+    function isValidOptionalTimestamp(data, field) {
+      return !(field in data) || data[field] is timestamp;
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() <= 254 &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidOptionalUrl(data, field) {
+      return !(field in data) ||
+        (data[field] is string &&
+         data[field].size() <= 500 &&
+         (data[field].size() == 0 ||
+          data[field].matches("^https://.*") ||
+          data[field].matches("^http://.*")));
+    }
+
+    function isValidList(listData, maxSize) {
+      return listData is list && listData.size() <= maxSize;
+    }
+
+    function isValidOptionalList(data, field, maxSize) {
+      return !(field in data) || isValidList(data[field], maxSize);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidUser(data, userId) {
+      return hasRequiredFields(['uid', 'email', 'displayName', 'accountType', 'role']) &&
+        hasOnlyAllowedFields([
+          'uid', 'email', 'displayName', 'accountType', 'role',
+          'phone', 'photoURL', 'createdAt', 'updatedAt'
+        ]) &&
+        data.uid is string &&
+        data.uid == userId &&
+        isValidEmail(data.email) &&
+        validStringLength(data, 'displayName', 1, 100) &&
+        data.accountType in ['Client', 'Student'] &&
+        data.role in ['user', 'admin'] &&
+        isValidOptionalString(data, 'phone', 0, 25) &&
+        isValidOptionalUrl(data, 'photoURL') &&
+        isValidOptionalTimestamp(data, 'createdAt') &&
+        isValidOptionalTimestamp(data, 'updatedAt');
+    }
+
+    function isValidProject(data) {
+      return hasRequiredFields(['title', 'category', 'buildType', 'audience', 'priceInr', 'techStack']) &&
+        hasOnlyAllowedFields([
+          'title', 'category', 'buildType', 'audience', 'priceInr', 'techStack',
+          'description', 'shortDescription', 'featured', 'demoUrl', 'imageUrl',
+          'deliveryTime', 'features', 'createdAt', 'updatedAt'
+        ]) &&
+        validStringLength(data, 'title', 1, 150) &&
+        validStringLength(data, 'category', 1, 60) &&
+        validStringLength(data, 'buildType', 1, 60) &&
+        validStringLength(data, 'audience', 1, 60) &&
+        data.priceInr is number &&
+        data.priceInr >= 0 &&
+        data.priceInr <= 100000000 &&
+        isValidList(data.techStack, 30) &&
+        isValidOptionalString(data, 'description', 0, 5000) &&
+        isValidOptionalString(data, 'shortDescription', 0, 300) &&
+        isValidOptionalBool(data, 'featured') &&
+        isValidOptionalUrl(data, 'demoUrl') &&
+        isValidOptionalUrl(data, 'imageUrl') &&
+        isValidOptionalString(data, 'deliveryTime', 0, 100) &&
+        isValidOptionalList(data, 'features', 30) &&
+        isValidOptionalTimestamp(data, 'createdAt') &&
+        isValidOptionalTimestamp(data, 'updatedAt');
+    }
+
+    function isValidOrder(data) {
+      return hasRequiredFields([
+          'userId', 'userEmail', 'userName', 'userRole',
+          'requestType', 'projectTitle', 'requirements', 'status'
+        ]) &&
+        hasOnlyAllowedFields([
+          'userId', 'userEmail', 'userName', 'userRole',
+          'requestType', 'projectTitle', 'requirements', 'status',
+          'projectId', 'phone', 'timeline', 'budget',
+          'adminNotes', 'deliverableUrl', 'demoUrl',
+          'createdAt', 'updatedAt'
+        ]) &&
+        validStringLength(data, 'userId', 1, 128) &&
+        isValidEmail(data.userEmail) &&
+        validStringLength(data, 'userName', 1, 100) &&
+        data.userRole in ['Client', 'Student'] &&
+        data.requestType in ['Ready-Made', 'Custom Build'] &&
+        validStringLength(data, 'projectTitle', 1, 200) &&
+        validStringLength(data, 'requirements', 1, 5000) &&
+        data.status in ['Pending Review', 'In Progress', 'Demo Ready', 'Completed'] &&
+        isValidOptionalString(data, 'projectId', 0, 128) &&
+        isValidOptionalString(data, 'phone', 0, 25) &&
+        isValidOptionalString(data, 'timeline', 0, 100) &&
+        isValidOptionalString(data, 'budget', 0, 100) &&
+        isValidOptionalString(data, 'adminNotes', 0, 2000) &&
+        isValidOptionalUrl(data, 'deliverableUrl') &&
+        isValidOptionalUrl(data, 'demoUrl') &&
+        isValidOptionalTimestamp(data, 'createdAt') &&
+        isValidOptionalTimestamp(data, 'updatedAt');
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. Admins: Read own doc only; never writable from client
+    match /admins/{userId} {
+      allow read: if isOwner(userId);
+      allow write: if false;
+    }
+
+    // 2. Users: Owner or Admin read; Owner create with role == 'user';
+    //    Owner update limited to displayName, phone, accountType, updatedAt;
+    //    Admin update/delete allowed.
+    match /users/{userId} {
+      allow read: if isOwner(userId) || isAdmin();
+
+      allow create: if isOwner(userId) &&
+        isValidUser(request.resource.data, userId) &&
+        request.resource.data.role == 'user';
+
+      allow update: if isValidUser(request.resource.data, userId) &&
+        areImmutableFieldsUnchanged(['uid', 'createdAt']) &&
+        (
+          (isOwner(userId) &&
+           request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+             'displayName', 'phone', 'accountType', 'updatedAt'
+           ]) &&
+           request.resource.data.role == resource.data.role &&
+           request.resource.data.uid == resource.data.uid) ||
+          isAdmin()
+        );
+
+      allow delete: if isAdmin();
+    }
+
+    // 3. Projects: Public catalog read; Admin-only write with validation
+    match /projects/{projectId} {
+      allow read: if true;
+
+      allow create: if isAdmin() &&
+        isValidProject(request.resource.data);
+
+      allow update: if isAdmin() &&
+        isValidProject(request.resource.data) &&
+        areImmutableFieldsUnchanged(['createdAt']);
+
+      allow delete: if isAdmin();
+    }
+
+    // 4. Orders: Owner or Admin read; Authenticated owner create as 'Pending Review';
+    //    Admin-only update and delete
+    match /orders/{orderId} {
+      allow read: if isAdmin() ||
+        (isAuthenticated() && resource.data.userId == request.auth.uid);
+
+      allow create: if isAuthenticated() &&
+        isValidOrder(request.resource.data) &&
+        request.resource.data.userId == request.auth.uid &&
+        request.resource.data.status == 'Pending Review' &&
+        !('adminNotes' in request.resource.data) &&
+        !('deliverableUrl' in request.resource.data) &&
+        !('demoUrl' in request.resource.data);
+
+      allow update: if isAdmin() &&
+        isValidOrder(request.resource.data) &&
+        areImmutableFieldsUnchanged(['userId', 'createdAt']);
+
+      allow delete: if isAdmin();
+    }
+
+    // 5. Default Deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
